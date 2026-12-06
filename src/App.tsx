@@ -10,6 +10,7 @@ import {
   Tv,
   X,
   RotateCcw,
+  Power,
 } from 'lucide-react';
 import type {
   ActiveTab,
@@ -21,8 +22,11 @@ import type {
 } from './types';
 import { useLocalStorage } from './hooks/useLocalStorage';
 import { formatCountdown } from './utils/format';
+import { backgroundAudio } from './utils/backgroundAudio';
+import { lookupDirectYouTubeUrl, safeFetchApiJson } from './utils/youtubeClient';
 import { YouTubePlayer } from './components/YouTubePlayer';
 import { SleepPanel } from './components/SleepPanel';
+import { ScreenOffOverlay } from './components/ScreenOffOverlay';
 import { VideoCard } from './components/VideoCard';
 import { VideoThumbnail } from './components/VideoThumbnail';
 import { FavoritesView, HistoryView } from './components/LibraryView';
@@ -67,13 +71,17 @@ export default function App() {
   );
 
   const [isSleepPanelOpen, setIsSleepPanelOpen] = useState(false);
+  const [isScreenOff, setIsScreenOff] = useState(false);
+  const [isVideoPlaying, setIsVideoPlaying] = useState(false);
   const [timerMode, setTimerMode] = useState<'minutes' | 'after_video' | null>(null);
   const [timerRemainingSeconds, setTimerRemainingSeconds] = useState<number | null>(null);
   const [timerEndAction, setTimerEndAction] = useState<SleepEndAction>('fade_pause');
   const [externalPauseSignal, setExternalPauseSignal] = useState(0);
+  const [externalTogglePlaySignal, setExternalTogglePlaySignal] = useState(0);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
 
   const noticeTimeoutRef = useRef<number | null>(null);
+  const sleepDeadlineRef = useRef<number | null>(null);
   const lastSavedProgressRef = useRef<Record<string, number>>({});
 
   const favoriteIds = useMemo(() => new Set(favorites.map((f) => f.id)), [favorites]);
@@ -93,11 +101,9 @@ export default function App() {
     setLoadingVideos(true);
     setFetchError(null);
     try {
-      const res = await fetch(`/api/youtube/discover?topic=${encodeURIComponent(selectedTopic)}`);
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || 'Không thể tải video từ YouTube.');
-      }
+      const data = await safeFetchApiJson<{ videos?: VideoItem[] }>(
+        `/api/youtube/discover?topic=${encodeURIComponent(selectedTopic)}`
+      );
       setVideos(data.videos || []);
     } catch (err) {
       setFetchError(err instanceof Error ? err.message : 'Lỗi kết nối YouTube.');
@@ -117,13 +123,21 @@ export default function App() {
     setLoadingVideos(true);
     setFetchError(null);
     try {
-      const res = await fetch(`/api/youtube/search?q=${encodeURIComponent(trimmed)}`);
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || 'Tìm kiếm YouTube thất bại.');
-      }
+      const data = await safeFetchApiJson<{ videos?: VideoItem[] }>(
+        `/api/youtube/search?q=${encodeURIComponent(trimmed)}`
+      );
       setVideos(data.videos || []);
     } catch (err) {
+      try {
+        const directVideo = await lookupDirectYouTubeUrl(trimmed);
+        if (directVideo) {
+          setVideos([directVideo]);
+          setFetchError(null);
+          return;
+        }
+      } catch {
+        // ignore fallback failure
+      }
       setFetchError(err instanceof Error ? err.message : 'Lỗi kết nối khi tìm kiếm YouTube.');
     } finally {
       setLoadingVideos(false);
@@ -136,25 +150,59 @@ export default function App() {
     }
   }, [topic, activeQuery, loadDiscoverTopic]);
 
-  // Sleep Timer countdown interval
+  // Wall-clock accurate Sleep Timer (stays accurate even if browser throttles background intervals)
   useEffect(() => {
-    if (timerMode !== 'minutes' || timerRemainingSeconds === null) return;
+    if (timerMode !== 'minutes' || sleepDeadlineRef.current === null) return;
 
-    const interval = window.setInterval(() => {
-      setTimerRemainingSeconds((prev) => {
-        if (prev === null) return null;
-        if (prev <= 1) {
-          setTimerMode(null);
-          setExternalPauseSignal((s) => s + 1);
-          showNotice('Đã tạm dừng phát video theo hẹn giờ ngủ.');
-          return null;
-        }
-        return prev - 1;
-      });
-    }, 1000);
+    const syncRemaining = () => {
+      const deadline = sleepDeadlineRef.current;
+      if (deadline === null) return;
+      const remaining = Math.ceil((deadline - Date.now()) / 1000);
+      if (remaining <= 0) {
+        sleepDeadlineRef.current = null;
+        setTimerMode(null);
+        setTimerRemainingSeconds(null);
+        setExternalPauseSignal((s) => s + 1);
+        backgroundAudio.releaseWakeLock();
+        showNotice('Đã tạm dừng phát video theo hẹn giờ ngủ.');
+      } else {
+        setTimerRemainingSeconds(remaining);
+      }
+    };
 
-    return () => window.clearInterval(interval);
-  }, [timerMode, timerRemainingSeconds, showNotice]);
+    syncRemaining();
+    const interval = window.setInterval(syncRemaining, 1000);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        syncRemaining();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+
+    return () => {
+      window.clearInterval(interval);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [timerMode, showNotice]);
+
+  // Manage Screen Wake Lock during Screen-Off blackout listening so OS/browser never kills YouTube audio
+  useEffect(() => {
+    if (isScreenOff && isVideoPlaying) {
+      backgroundAudio.acquireWakeLock();
+    } else {
+      backgroundAudio.releaseWakeLock();
+    }
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible' && isScreenOff && isVideoPlaying) {
+        backgroundAudio.acquireWakeLock();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [isScreenOff, isVideoPlaying]);
 
   // Calculate gentle fade-out volume multiplier during final 12 seconds
   const volumeMultiplier = useMemo(() => {
@@ -203,12 +251,12 @@ export default function App() {
       setUpNext(localCandidates);
 
       try {
-        const res = await fetch(`/api/youtube/video/${encodeURIComponent(video.id)}`);
-        if (res.ok) {
-          const data = await res.json();
-          if (Array.isArray(data.related) && data.related.length > 0) {
-            setUpNext(data.related);
-          }
+        const data = await safeFetchApiJson<{ related?: VideoItem[] }>(
+          `/api/youtube/video/${encodeURIComponent(video.id)}`,
+          0
+        );
+        if (Array.isArray(data.related) && data.related.length > 0) {
+          setUpNext(data.related);
         }
       } catch {
         // Keep localCandidates silently if related lookup fails
@@ -274,6 +322,8 @@ export default function App() {
 
   const handleStartMinuteTimer = useCallback(
     (minutes: number) => {
+      const totalMs = minutes * 60 * 1000;
+      sleepDeadlineRef.current = Date.now() + totalMs;
       setTimerMode('minutes');
       setTimerRemainingSeconds(minutes * 60);
       showNotice(`Đã hẹn giờ tắt sau ${minutes} phút.`);
@@ -282,16 +332,21 @@ export default function App() {
   );
 
   const handleStartAfterVideoTimer = useCallback(() => {
+    sleepDeadlineRef.current = null;
     setTimerMode('after_video');
     setTimerRemainingSeconds(null);
     showNotice('Sẽ tự động dừng khi hết video đang phát.');
   }, [showNotice]);
 
   const handleExtendTimer = useCallback((extraMinutes: number) => {
-    setTimerRemainingSeconds((prev) => (prev !== null ? prev + extraMinutes * 60 : extraMinutes * 60));
+    const extraMs = extraMinutes * 60 * 1000;
+    const base = sleepDeadlineRef.current ?? Date.now();
+    sleepDeadlineRef.current = base + extraMs;
+    setTimerRemainingSeconds(Math.ceil((sleepDeadlineRef.current - Date.now()) / 1000));
   }, []);
 
   const handleCancelTimer = useCallback(() => {
+    sleepDeadlineRef.current = null;
     setTimerMode(null);
     setTimerRemainingSeconds(null);
     showNotice('Đã hủy hẹn giờ tắt.');
@@ -395,6 +450,20 @@ export default function App() {
 
           {/* Sidebar Bottom Sleep Sanctuary Controls */}
           <div className="space-y-2 border-t border-white/[0.07] pt-4">
+            {activeVideo && (
+              <button
+                type="button"
+                onClick={() => setIsScreenOff(true)}
+                className="flex min-h-[40px] w-full items-center justify-between rounded-lg border border-amber-500/35 bg-amber-500/12 px-3 py-2 text-xs font-medium text-amber-200 transition-colors hover:bg-amber-500/20"
+              >
+                <span className="flex items-center gap-2 whitespace-nowrap">
+                  <Power className="h-4 w-4 text-amber-400" />
+                  <span>Tắt màn hình</span>
+                </span>
+                <span className="text-[11px] font-semibold">Nghe nền</span>
+              </button>
+            )}
+
             <button
               type="button"
               onClick={() => handleUpdateSleepSettings({ enabled: !sleepSettings.enabled })}
@@ -542,7 +611,10 @@ export default function App() {
                     hasNextVideo={upNext.length > 0}
                     onPlayNext={handlePlayNext}
                     externalPauseSignal={externalPauseSignal}
+                    externalTogglePlaySignal={externalTogglePlaySignal}
                     volumeMultiplier={volumeMultiplier}
+                    onTurnScreenOff={() => setIsScreenOff(true)}
+                    onPlaybackChange={setIsVideoPlaying}
                   />
                 </div>
 
@@ -828,6 +900,18 @@ export default function App() {
         onExtendTimer={handleExtendTimer}
         onCancelTimer={handleCancelTimer}
         hasActiveVideo={Boolean(activeVideo)}
+        onTurnScreenOff={() => setIsScreenOff(true)}
+      />
+
+      {/* Pure Black Screen-Off Listening Overlay */}
+      <ScreenOffOverlay
+        isOpen={isScreenOff}
+        video={activeVideo}
+        isPlaying={isVideoPlaying}
+        timerRemainingSeconds={timerRemainingSeconds}
+        timerMode={timerMode}
+        onTogglePlayPause={() => setExternalTogglePlaySignal((s) => s + 1)}
+        onWakeScreen={() => setIsScreenOff(false)}
       />
 
       {/* Non-intrusive Status Notification */}

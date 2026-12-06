@@ -337,6 +337,20 @@ async function startServer() {
     }
   });
 
+  // Ensure unmatched /api/* routes always return JSON, never HTML index.html
+  app.use('/api', (_req: Request, res: Response) => {
+    res.status(404).json({ error: 'Đường dẫn API không tồn tại.' });
+  });
+
+  app.use((err: unknown, req: Request, res: Response, next: (err?: unknown) => void) => {
+    if (req.path.startsWith('/api')) {
+      console.error('API middleware error:', err);
+      res.status(500).json({ error: 'Lỗi xử lý máy chủ YouTube.' });
+      return;
+    }
+    next(err);
+  });
+
   const isProd = process.env.NODE_ENV === 'production';
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');

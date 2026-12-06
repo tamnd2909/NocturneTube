@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Moon, Timer, VolumeX, Pause, EyeOff, Lock, X, Plus } from 'lucide-react';
+import { Moon, Timer, VolumeX, Pause, EyeOff, Lock, X, Plus, Power } from 'lucide-react';
 import type { SleepEndAction, SleepSettings } from '../types';
 import { formatCountdown } from '../utils/format';
 
@@ -17,6 +17,7 @@ interface SleepPanelProps {
   onExtendTimer: (extraMinutes: number) => void;
   onCancelTimer: () => void;
   hasActiveVideo: boolean;
+  onTurnScreenOff: () => void;
 }
 
 const PRESET_MINUTES = [15, 30, 45, 60, 90];
@@ -35,6 +36,7 @@ export function SleepPanel({
   onExtendTimer,
   onCancelTimer,
   hasActiveVideo,
+  onTurnScreenOff,
 }: SleepPanelProps) {
   const [customMinutes, setCustomMinutes] = useState('25');
 
@@ -307,6 +309,25 @@ export function SleepPanel({
                   className="h-4 w-4 accent-amber-500"
                 />
               </label>
+
+              {hasActiveVideo && (
+                <div className="border-t border-white/[0.06] pt-3">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onTurnScreenOff();
+                    }}
+                    className="flex min-h-[42px] w-full items-center justify-center gap-2 rounded-lg border border-amber-500/40 bg-amber-500/15 px-4 py-2 text-xs font-semibold text-amber-200 transition-colors hover:bg-amber-500/25"
+                  >
+                    <Power className="h-4 w-4 text-amber-400" />
+                    <span>Tắt đen màn hình ngay (vẫn giữ tiếng phát liên tục)</span>
+                  </button>
+                  <p className="mt-2 text-[11px] leading-relaxed text-slate-400">
+                    Khi bật chế độ tắt màn hình, âm thanh tiếp tục phát nền và tự động tắt máy/màn hình theo hẹn giờ ngủ.
+                  </p>
+                </div>
+              )}
             </div>
           </section>
         </div>

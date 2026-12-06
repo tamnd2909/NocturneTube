@@ -12,6 +12,7 @@ import {
   EyeOff,
   ExternalLink,
   SunMoon,
+  Power,
 } from 'lucide-react';
 import type { SleepEndAction, SleepSettings, VideoItem } from '../types';
 import {
@@ -19,6 +20,7 @@ import {
   formatDurationSeconds,
   formatViewCount,
 } from '../utils/format';
+import { backgroundAudio } from '../utils/backgroundAudio';
 
 interface YTPlayerInstance {
   destroy: () => void;
@@ -128,7 +130,10 @@ interface YouTubePlayerProps {
   hasNextVideo: boolean;
   onPlayNext: () => void;
   externalPauseSignal: number;
+  externalTogglePlaySignal?: number;
   volumeMultiplier: number; // 0.0 to 1.0 (used for smooth sleep fade-out)
+  onTurnScreenOff: () => void;
+  onPlaybackChange?: (playing: boolean) => void;
 }
 
 export function YouTubePlayer({
@@ -146,13 +151,19 @@ export function YouTubePlayer({
   hasNextVideo,
   onPlayNext,
   externalPauseSignal,
+  externalTogglePlaySignal = 0,
   volumeMultiplier,
+  onTurnScreenOff,
+  onPlaybackChange,
 }: YouTubePlayerProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const playerRef = useRef<YTPlayerInstance | null>(null);
   const currentVideoIdRef = useRef<string>(video.id);
   const onVideoEndedRef = useRef(onVideoEnded);
   const onProgressRef = useRef(onProgressUpdate);
+  const onPlayNextRef = useRef(onPlayNext);
+  const onPlaybackChangeRef = useRef(onPlaybackChange);
+  const manualPauseRef = useRef(false);
 
   const [apiFallback, setApiFallback] = useState(false);
   const [playerReady, setPlayerReady] = useState(false);
@@ -164,6 +175,8 @@ export function YouTubePlayer({
 
   onVideoEndedRef.current = onVideoEnded;
   onProgressRef.current = onProgressUpdate;
+  onPlayNextRef.current = onPlayNext;
+  onPlaybackChangeRef.current = onPlaybackChange;
 
   // Initialize YT.Player once
   useEffect(() => {
@@ -194,21 +207,45 @@ export function YouTubePlayer({
               if (cancelled) return;
               playerRef.current = event.target;
               setPlayerReady(true);
+              manualPauseRef.current = false;
               const d = event.target.getDuration();
               if (d > 0) setDuration(d);
               event.target.setVolume(Math.round(baseVolume * volumeMultiplier));
+              backgroundAudio.startKeepAlive();
+              backgroundAudio.setPlaybackState('playing');
+              onPlaybackChangeRef.current?.(true);
             },
             onStateChange: (event) => {
               if (cancelled) return;
               const state = event.data;
               if (state === 1) {
+                manualPauseRef.current = false;
                 setIsPlaying(true);
                 const d = event.target.getDuration();
                 if (d > 0) setDuration(d);
+                backgroundAudio.startKeepAlive();
+                backgroundAudio.setPlaybackState('playing');
+                onPlaybackChangeRef.current?.(true);
               } else if (state === 2) {
+                // If browser/YouTube embed auto-paused when screen turned off or tab hidden, attempt immediate resume
+                if (document.visibilityState === 'hidden' && !manualPauseRef.current) {
+                  try {
+                    event.target.playVideo();
+                    backgroundAudio.startKeepAlive();
+                    return;
+                  } catch {
+                    // ignore
+                  }
+                }
                 setIsPlaying(false);
+                backgroundAudio.stopKeepAlive();
+                backgroundAudio.setPlaybackState('paused');
+                onPlaybackChangeRef.current?.(false);
               } else if (state === 0) {
                 setIsPlaying(false);
+                backgroundAudio.stopKeepAlive();
+                backgroundAudio.setPlaybackState('none');
+                onPlaybackChangeRef.current?.(false);
                 onVideoEndedRef.current();
               }
             },
@@ -228,6 +265,9 @@ export function YouTubePlayer({
 
     return () => {
       cancelled = true;
+      backgroundAudio.stopKeepAlive();
+      backgroundAudio.setPlaybackState('none');
+      onPlaybackChangeRef.current?.(false);
       if (instance) {
         try {
           instance.destroy();
@@ -249,17 +289,86 @@ export function YouTubePlayer({
 
     if (playerRef.current && playerReady && !apiFallback) {
       try {
+        manualPauseRef.current = false;
         playerRef.current.loadVideoById(
           video.id,
           startAtSeconds > 5 ? Math.floor(startAtSeconds) : 0
         );
         playerRef.current.setVolume(Math.round(baseVolume * volumeMultiplier));
         setIsPlaying(true);
+        backgroundAudio.startKeepAlive();
+        onPlaybackChangeRef.current?.(true);
       } catch {
         setApiFallback(true);
       }
     }
   }, [video.id, video.durationSeconds, startAtSeconds, playerReady, apiFallback, baseVolume, volumeMultiplier]);
+
+  // Register MediaSession metadata & lock-screen playback handlers
+  useEffect(() => {
+    backgroundAudio.updateMediaSessionMetadata(video, {
+      onPlay: () => {
+        manualPauseRef.current = false;
+        playerRef.current?.playVideo();
+        backgroundAudio.startKeepAlive();
+      },
+      onPause: () => {
+        manualPauseRef.current = true;
+        playerRef.current?.pauseVideo();
+        backgroundAudio.stopKeepAlive();
+      },
+      onNext: hasNextVideo ? () => onPlayNextRef.current() : undefined,
+      onSeekBackward: () => {
+        if (!playerRef.current) return;
+        const pos = playerRef.current.getCurrentTime();
+        playerRef.current.seekTo(Math.max(0, pos - 10), true);
+      },
+      onSeekForward: () => {
+        if (!playerRef.current) return;
+        const pos = playerRef.current.getCurrentTime();
+        playerRef.current.seekTo(pos + 10, true);
+      },
+      onSeekTo: (time) => {
+        playerRef.current?.seekTo(time, true);
+      },
+    });
+  }, [video, hasNextVideo]);
+
+  // Keep audio playing when page becomes hidden / screen locks
+  useEffect(() => {
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden' && !manualPauseRef.current) {
+        backgroundAudio.startKeepAlive();
+        window.setTimeout(() => {
+          if (playerRef.current && !manualPauseRef.current) {
+            try {
+              const st = playerRef.current.getPlayerState();
+              if (st === 2 || st === -1) {
+                playerRef.current.playVideo();
+              }
+            } catch {
+              // ignore
+            }
+          }
+        }, 300);
+        window.setTimeout(() => {
+          if (playerRef.current && !manualPauseRef.current) {
+            try {
+              const st = playerRef.current.getPlayerState();
+              if (st === 2) {
+                playerRef.current.playVideo();
+              }
+            } catch {
+              // ignore
+            }
+          }
+        }, 900);
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', handleVisibilityChange);
+  }, []);
 
   // Apply volume & sleep fade multiplier
   useEffect(() => {
@@ -279,6 +388,10 @@ export function YouTubePlayer({
   // Pause immediately when sleep timer expires
   useEffect(() => {
     if (externalPauseSignal === 0) return;
+    manualPauseRef.current = true;
+    backgroundAudio.stopKeepAlive();
+    backgroundAudio.setPlaybackState('paused');
+    onPlaybackChangeRef.current?.(false);
     if (playerRef.current && playerReady) {
       try {
         playerRef.current.pauseVideo();
@@ -288,6 +401,25 @@ export function YouTubePlayer({
       }
     }
   }, [externalPauseSignal, playerReady]);
+
+  // External Play/Pause toggle (e.g., from ScreenOffOverlay)
+  useEffect(() => {
+    if (externalTogglePlaySignal === 0) return;
+    if (!playerRef.current || !playerReady) return;
+    try {
+      const state = playerRef.current.getPlayerState();
+      if (state === 1) {
+        manualPauseRef.current = true;
+        playerRef.current.pauseVideo();
+      } else {
+        manualPauseRef.current = false;
+        playerRef.current.playVideo();
+        backgroundAudio.startKeepAlive();
+      }
+    } catch {
+      // ignore
+    }
+  }, [externalTogglePlaySignal, playerReady]);
 
   // Poll playback progress every second
   useEffect(() => {
@@ -301,6 +433,9 @@ export function YouTubePlayer({
           setCurrentTime(pos);
           if (pos > 3 && onProgressRef.current) {
             onProgressRef.current(currentVideoIdRef.current, Math.floor(pos));
+          }
+          if (Number.isFinite(dur) && dur > 0) {
+            backgroundAudio.setPositionState(dur, pos);
           }
         }
         if (Number.isFinite(dur) && dur > 0) {
@@ -317,9 +452,12 @@ export function YouTubePlayer({
     if (!playerRef.current || !playerReady) return;
     try {
       if (isPlaying) {
+        manualPauseRef.current = true;
         playerRef.current.pauseVideo();
       } else {
+        manualPauseRef.current = false;
         playerRef.current.playVideo();
+        backgroundAudio.startKeepAlive();
       }
     } catch {
       // ignore
@@ -482,6 +620,16 @@ export function YouTubePlayer({
             >
               <Heart className={`h-4 w-4 ${isFavorite ? 'fill-rose-400 text-rose-400' : ''}`} />
               <span>{isFavorite ? 'Đã thích' : 'Yêu thích'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={onTurnScreenOff}
+              className="inline-flex min-h-[40px] items-center gap-2 rounded-lg border border-amber-500/35 bg-amber-500/12 px-3.5 py-2 text-sm font-medium text-amber-200 transition-colors hover:bg-amber-500/20 whitespace-nowrap shrink-0"
+              title="Tắt đen màn hình mà vẫn nghe tiếng liên tục"
+            >
+              <Power className="h-4 w-4 text-amber-400" />
+              <span>Tắt màn hình</span>
             </button>
 
             <button
