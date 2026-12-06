@@ -35,7 +35,8 @@ export async function lookupDirectYouTubeUrl(input: string): Promise<VideoItem |
 
   try {
     const res = await fetch(oembedUrl);
-    if (res.ok && (res.headers.get('content-type') || '').includes('application/json')) {
+    const ct = res.headers.get('content-type') || '';
+    if (res.ok && ct.includes('application/json')) {
       const data = (await res.json()) as {
         title?: string;
         author_name?: string;
@@ -89,8 +90,17 @@ export async function fetchDiscoverViaOembedFallback(topic: string): Promise<Vid
   return results.filter((item): item is VideoItem => item !== null);
 }
 
-export async function safeFetchApiJson<T>(url: string, retries = 3): Promise<T> {
-  const delays = [800, 1400, 2200];
+export function normalizeVietnameseText(text: string): string {
+  return text
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .trim();
+}
+
+export async function safeFetchApiJson<T>(url: string, retries = 2): Promise<T> {
+  const delays = [700, 1400];
   let lastErrorMessage = 'Máy chủ kết nối YouTube tạm thời chưa sẵn sàng.';
 
   for (let attempt = 0; attempt <= retries; attempt++) {
@@ -100,6 +110,7 @@ export async function safeFetchApiJson<T>(url: string, retries = 3): Promise<T> 
           Accept: 'application/json',
         },
         cache: 'no-store',
+        credentials: 'same-origin',
       });
 
       const contentType = res.headers.get('content-type') || '';
@@ -116,20 +127,29 @@ export async function safeFetchApiJson<T>(url: string, retries = 3): Promise<T> 
         `[NocturneTube] Non-JSON response (${res.status}, ${contentType}) from ${url}:`,
         bodyText.slice(0, 120)
       );
+
+      // If a static SPA server returned 200 text/html (index.html), don't waste 4s retrying
+      if (res.status === 200 && contentType.includes('text/html')) {
+        throw new Error('STATIC_HTML_FALLBACK');
+      }
+
       lastErrorMessage = `Máy chủ trả về phản hồi không phải JSON (HTTP ${res.status}).`;
     } catch (err) {
-      if (err instanceof Error && !err.message.includes('Failed to fetch')) {
-        // Real JSON API error (e.g. HTTP 400 / 500 JSON message from server) -> don't retry blindly
-        if (!err.message.includes('không phải JSON')) {
+      if (err instanceof Error) {
+        if (err.message === 'STATIC_HTML_FALLBACK') {
           throw err;
         }
-      } else {
-        lastErrorMessage = 'Không thể kết nối tới máy chủ YouTube.';
+        if (!err.message.includes('Failed to fetch') && !err.message.includes('không phải JSON')) {
+          throw err;
+        }
+        if (err.message.includes('Failed to fetch')) {
+          lastErrorMessage = 'Không thể kết nối tới máy chủ YouTube.';
+        }
       }
     }
 
     if (attempt < retries) {
-      const waitMs = delays[attempt] ?? 2000;
+      const waitMs = delays[attempt] ?? 1200;
       await new Promise((resolve) => window.setTimeout(resolve, waitMs));
     }
   }

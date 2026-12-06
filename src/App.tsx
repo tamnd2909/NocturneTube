@@ -26,6 +26,7 @@ import { backgroundAudio } from './utils/backgroundAudio';
 import {
   fetchDiscoverViaOembedFallback,
   lookupDirectYouTubeUrl,
+  normalizeVietnameseText,
   safeFetchApiJson,
 } from './utils/youtubeClient';
 import { YouTubePlayer } from './components/YouTubePlayer';
@@ -87,6 +88,7 @@ export default function App() {
   const noticeTimeoutRef = useRef<number | null>(null);
   const sleepDeadlineRef = useRef<number | null>(null);
   const lastSavedProgressRef = useRef<Record<string, number>>({});
+  const resultsSectionRef = useRef<HTMLElement | null>(null);
 
   const favoriteIds = useMemo(() => new Set(favorites.map((f) => f.id)), [favorites]);
 
@@ -126,37 +128,75 @@ export default function App() {
     }
   }, []);
 
-  const executeSearch = useCallback(async (query: string) => {
-    const trimmed = query.trim();
-    if (!trimmed) {
-      setActiveQuery(null);
-      return;
-    }
-    setActiveTab('discover');
-    setActiveQuery(trimmed);
-    setLoadingVideos(true);
-    setFetchError(null);
-    try {
-      const data = await safeFetchApiJson<{ videos?: VideoItem[] }>(
-        `/api/youtube/search?q=${encodeURIComponent(trimmed)}`
-      );
-      setVideos(data.videos || []);
-    } catch (err) {
-      try {
-        const directVideo = await lookupDirectYouTubeUrl(trimmed);
-        if (directVideo) {
-          setVideos([directVideo]);
-          setFetchError(null);
-          return;
-        }
-      } catch {
-        // ignore fallback failure
+  const executeSearch = useCallback(
+    async (query: string) => {
+      const trimmed = query.trim();
+      setActiveTab('discover');
+      if (!trimmed) {
+        setActiveQuery(null);
+        showNotice('Hãy nhập từ khóa hoặc dán link YouTube vào ô tìm kiếm.');
+        return;
       }
-      setFetchError(err instanceof Error ? err.message : 'Lỗi kết nối khi tìm kiếm YouTube.');
-    } finally {
-      setLoadingVideos(false);
-    }
-  }, []);
+      setActiveQuery(trimmed);
+      setLoadingVideos(true);
+      setFetchError(null);
+
+      // Scroll results into view if user is currently watching a video above the fold
+      window.setTimeout(() => {
+        resultsSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }, 60);
+
+      try {
+        const data = await safeFetchApiJson<{ videos?: VideoItem[] }>(
+          `/api/youtube/search?q=${encodeURIComponent(trimmed)}`
+        );
+        setVideos(data.videos || []);
+      } catch (err) {
+        try {
+          const directVideo = await lookupDirectYouTubeUrl(trimmed);
+          if (directVideo) {
+            setVideos([directVideo]);
+            setFetchError(null);
+            return;
+          }
+
+          // If backend search API is unavailable (e.g. static preview), search across all oEmbed-fetched videos + library
+          if (err instanceof Error && err.message === 'STATIC_HTML_FALLBACK') {
+            const seedBatches = await Promise.all(
+              ['all', 'sleep', 'lofi', 'nature', 'acoustic'].map((t) =>
+                fetchDiscoverViaOembedFallback(t)
+              )
+            );
+            const poolMap = new Map<string, VideoItem>();
+            for (const item of [...favorites, ...history, ...videos, ...seedBatches.flat()]) {
+              if (!poolMap.has(item.id)) poolMap.set(item.id, item);
+            }
+            const needle = normalizeVietnameseText(trimmed);
+            const tokens = needle.split(/\s+/).filter(Boolean);
+            const matched = Array.from(poolMap.values()).filter((item) => {
+              const hay = normalizeVietnameseText(`${item.title} ${item.channelName}`);
+              return tokens.every((tok) => hay.includes(tok));
+            });
+            if (matched.length > 0) {
+              setVideos(matched);
+              setFetchError(null);
+              return;
+            }
+            setFetchError(
+              'Môi trường xem trước hiện chưa kết nối máy chủ tìm kiếm YouTube. Bạn có thể dán trực tiếp link hoặc mã video YouTube vào ô tìm kiếm để xem ngay.'
+            );
+            return;
+          }
+        } catch {
+          // ignore fallback error
+        }
+        setFetchError(err instanceof Error ? err.message : 'Lỗi kết nối khi tìm kiếm YouTube.');
+      } finally {
+        setLoadingVideos(false);
+      }
+    },
+    [favorites, history, videos]
+  );
 
   useEffect(() => {
     if (activeQuery === null) {
@@ -551,7 +591,8 @@ export default function App() {
                 <div className="relative min-w-0 flex-1">
                   <Search className="pointer-events-none absolute top-1/2 left-3.5 h-4 w-4 -translate-y-1/2 text-slate-500" />
                   <input
-                    type="search"
+                    type="text"
+                    enterKeyHint="search"
                     value={searchInput}
                     onChange={(e) => setSearchInput(e.target.value)}
                     placeholder="Tìm kiếm video YouTube hoặc dán link YouTube..."
@@ -571,9 +612,10 @@ export default function App() {
                 </div>
                 <button
                   type="submit"
-                  className="h-10 rounded-lg bg-amber-500 px-4 text-sm font-semibold text-slate-950 transition-colors hover:bg-amber-400 whitespace-nowrap shrink-0"
+                  disabled={loadingVideos && activeQuery !== null}
+                  className="h-10 rounded-lg bg-amber-500 px-4 text-sm font-semibold text-slate-950 transition-colors hover:bg-amber-400 disabled:opacity-60 whitespace-nowrap shrink-0"
                 >
-                  Tìm kiếm
+                  {loadingVideos && activeQuery !== null ? 'Đang tìm...' : 'Tìm kiếm'}
                 </button>
               </form>
 
@@ -690,7 +732,11 @@ export default function App() {
 
             {/* Tab Views */}
             {activeTab === 'discover' && (
-              <section aria-label="Tìm kiếm và khám phá video YouTube" className="space-y-5">
+              <section
+                ref={resultsSectionRef}
+                aria-label="Tìm kiếm và khám phá video YouTube"
+                className="scroll-mt-20 space-y-5"
+              >
                 {/* Topic Segmented Tabs OR Search Result Title */}
                 {activeQuery ? (
                   <div className="flex flex-wrap items-center justify-between gap-3">
