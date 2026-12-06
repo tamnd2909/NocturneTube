@@ -1,0 +1,8 @@
+{
+  "name": "NocturneTube",
+  "description": "Ứng dụng tìm kiếm và xem video YouTube với chế độ ngủ dịu mắt, hẹn giờ tắt tự động, danh sách yêu thích và lịch sử xem.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
