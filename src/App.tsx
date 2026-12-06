@@ -23,7 +23,11 @@ import type {
 import { useLocalStorage } from './hooks/useLocalStorage';
 import { formatCountdown } from './utils/format';
 import { backgroundAudio } from './utils/backgroundAudio';
-import { lookupDirectYouTubeUrl, safeFetchApiJson } from './utils/youtubeClient';
+import {
+  fetchDiscoverViaOembedFallback,
+  lookupDirectYouTubeUrl,
+  safeFetchApiJson,
+} from './utils/youtubeClient';
 import { YouTubePlayer } from './components/YouTubePlayer';
 import { SleepPanel } from './components/SleepPanel';
 import { ScreenOffOverlay } from './components/ScreenOffOverlay';
@@ -106,6 +110,16 @@ export default function App() {
       );
       setVideos(data.videos || []);
     } catch (err) {
+      try {
+        const fallbackVideos = await fetchDiscoverViaOembedFallback(selectedTopic);
+        if (fallbackVideos.length > 0) {
+          setVideos(fallbackVideos);
+          setFetchError(null);
+          return;
+        }
+      } catch {
+        // ignore fallback failure
+      }
       setFetchError(err instanceof Error ? err.message : 'Lỗi kết nối YouTube.');
     } finally {
       setLoadingVideos(false);
@@ -532,9 +546,9 @@ export default function App() {
               {/* YouTube Search Input */}
               <form
                 onSubmit={handleSearchSubmit}
-                className="flex max-w-2xl flex-1 items-center gap-2"
+                className="flex min-w-0 max-w-2xl flex-1 items-center gap-2"
               >
-                <div className="relative flex-1">
+                <div className="relative min-w-0 flex-1">
                   <Search className="pointer-events-none absolute top-1/2 left-3.5 h-4 w-4 -translate-y-1/2 text-slate-500" />
                   <input
                     type="search"

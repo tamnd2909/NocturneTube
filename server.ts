@@ -353,12 +353,31 @@ async function startServer() {
 
   const isProd = process.env.NODE_ENV === 'production';
   if (!isProd) {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
+    let viteMiddleware: ((req: Request, res: Response, next: (err?: unknown) => void) => void) | null = null;
+    const viteReady = import('vite')
+      .then(({ createServer: createViteServer }) =>
+        createViteServer({
+          server: { middlewareMode: true },
+          appType: 'spa',
+        })
+      )
+      .then((vite) => {
+        viteMiddleware = vite.middlewares;
+      })
+      .catch((err) => {
+        console.error('Failed to initialize Vite dev middleware:', err);
+      });
+
+    app.use(async (req: Request, res: Response, next: (err?: unknown) => void) => {
+      if (!viteMiddleware) {
+        await viteReady;
+      }
+      if (viteMiddleware) {
+        viteMiddleware(req, res, next);
+      } else {
+        next();
+      }
     });
-    app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(__dirname, 'dist');
     app.use(express.static(distPath));
