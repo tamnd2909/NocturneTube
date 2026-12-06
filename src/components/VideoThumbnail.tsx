@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Play } from 'lucide-react';
 
 interface VideoThumbnailProps {
@@ -17,6 +17,10 @@ export function VideoThumbnail({
   className = '',
 }: VideoThumbnailProps) {
   const [hasError, setHasError] = useState(false);
+
+  useEffect(() => {
+    setHasError(false);
+  }, [src]);
 
   return (
     <div

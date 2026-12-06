@@ -24,10 +24,11 @@ import { useLocalStorage } from './hooks/useLocalStorage';
 import { formatCountdown } from './utils/format';
 import { backgroundAudio } from './utils/backgroundAudio';
 import {
+  DISCOVER_TOPIC_QUERIES,
   fetchDiscoverViaOembedFallback,
-  lookupDirectYouTubeUrl,
-  normalizeVietnameseText,
+  getFriendlyYouTubeError,
   safeFetchApiJson,
+  searchYouTubeClientFallback,
 } from './utils/youtubeClient';
 import { YouTubePlayer } from './components/YouTubePlayer';
 import { SleepPanel } from './components/SleepPanel';
@@ -102,7 +103,7 @@ export default function App() {
     }, 4500);
   }, []);
 
-  // Load discovery or search results from backend YouTube route
+  // Load discovery or search results from backend YouTube route with fast client fallback
   const loadDiscoverTopic = useCallback(async (selectedTopic: string) => {
     setLoadingVideos(true);
     setFetchError(null);
@@ -110,8 +111,23 @@ export default function App() {
       const data = await safeFetchApiJson<{ videos?: VideoItem[] }>(
         `/api/youtube/discover?topic=${encodeURIComponent(selectedTopic)}`
       );
-      setVideos(data.videos || []);
+      if (data.videos && data.videos.length > 0) {
+        setVideos(data.videos);
+        return;
+      }
+      throw new Error('EMPTY_SERVER_DISCOVER');
     } catch (err) {
+      try {
+        const query = DISCOVER_TOPIC_QUERIES[selectedTopic] || DISCOVER_TOPIC_QUERIES.all;
+        const fallbackResults = await searchYouTubeClientFallback(query);
+        if (fallbackResults.length > 0) {
+          setVideos(fallbackResults);
+          setFetchError(null);
+          return;
+        }
+      } catch {
+        // Fallback to oEmbed curated seeds
+      }
       try {
         const fallbackVideos = await fetchDiscoverViaOembedFallback(selectedTopic);
         if (fallbackVideos.length > 0) {
@@ -122,7 +138,7 @@ export default function App() {
       } catch {
         // ignore fallback failure
       }
-      setFetchError(err instanceof Error ? err.message : 'Lỗi kết nối YouTube.');
+      setFetchError(getFriendlyYouTubeError(err, 'Không thể tải danh sách video đề xuất từ YouTube.'));
     } finally {
       setLoadingVideos(false);
     }
@@ -138,6 +154,7 @@ export default function App() {
         return;
       }
       setActiveQuery(trimmed);
+      setVideos([]);
       setLoadingVideos(true);
       setFetchError(null);
 
@@ -150,52 +167,33 @@ export default function App() {
         const data = await safeFetchApiJson<{ videos?: VideoItem[] }>(
           `/api/youtube/search?q=${encodeURIComponent(trimmed)}`
         );
-        setVideos(data.videos || []);
+        const serverVideos = data.videos || [];
+        if (serverVideos.length > 0) {
+          setVideos(serverVideos);
+          return;
+        }
+        // If server returned 0 videos, double-check via client fallback before showing empty state
+        const fallbackResults = await searchYouTubeClientFallback(trimmed);
+        setVideos(fallbackResults);
       } catch (err) {
         try {
-          const directVideo = await lookupDirectYouTubeUrl(trimmed);
-          if (directVideo) {
-            setVideos([directVideo]);
-            setFetchError(null);
-            return;
-          }
-
-          // If backend search API is unavailable (e.g. static preview), search across all oEmbed-fetched videos + library
-          if (err instanceof Error && err.message === 'STATIC_HTML_FALLBACK') {
-            const seedBatches = await Promise.all(
-              ['all', 'sleep', 'lofi', 'nature', 'acoustic'].map((t) =>
-                fetchDiscoverViaOembedFallback(t)
-              )
-            );
-            const poolMap = new Map<string, VideoItem>();
-            for (const item of [...favorites, ...history, ...videos, ...seedBatches.flat()]) {
-              if (!poolMap.has(item.id)) poolMap.set(item.id, item);
-            }
-            const needle = normalizeVietnameseText(trimmed);
-            const tokens = needle.split(/\s+/).filter(Boolean);
-            const matched = Array.from(poolMap.values()).filter((item) => {
-              const hay = normalizeVietnameseText(`${item.title} ${item.channelName}`);
-              return tokens.every((tok) => hay.includes(tok));
-            });
-            if (matched.length > 0) {
-              setVideos(matched);
-              setFetchError(null);
-              return;
-            }
-            setFetchError(
-              'Môi trường xem trước hiện chưa kết nối máy chủ tìm kiếm YouTube. Bạn có thể dán trực tiếp link hoặc mã video YouTube vào ô tìm kiếm để xem ngay.'
-            );
-            return;
-          }
-        } catch {
-          // ignore fallback error
+          const fallbackResults = await searchYouTubeClientFallback(trimmed);
+          setVideos(fallbackResults);
+          setFetchError(null);
+          return;
+        } catch (fallbackErr) {
+          setFetchError(
+            getFriendlyYouTubeError(
+              err instanceof Error && err.message !== 'STATIC_HTML_FALLBACK' ? err : fallbackErr,
+              'Không thể tìm kiếm video YouTube lúc này. Vui lòng thử lại hoặc dán trực tiếp link video.'
+            )
+          );
         }
-        setFetchError(err instanceof Error ? err.message : 'Lỗi kết nối khi tìm kiếm YouTube.');
       } finally {
         setLoadingVideos(false);
       }
     },
-    [favorites, history, videos]
+    [showNotice]
   );
 
   useEffect(() => {

@@ -25,6 +25,30 @@ function extractDirectYouTubeId(input: string): string | null {
   return null;
 }
 
+function parseDurationToSeconds(text: string): number {
+  if (!text) return 0;
+  const parts = text.split(':').map((p) => parseInt(p.replace(/\D/g, ''), 10));
+  if (parts.some((n) => Number.isNaN(n))) return 0;
+  if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+  if (parts.length === 2) return parts[0] * 60 + parts[1];
+  if (parts.length === 1) return parts[0];
+  return 0;
+}
+
+function parseCompactViews(text?: string): number {
+  if (!text) return 0;
+  const cleaned = text.trim().toUpperCase().replace(/,/g, '');
+  const match = cleaned.match(/^([\d.]+)\s*([KMB])?$/);
+  if (!match) return 0;
+  const num = parseFloat(match[1]);
+  if (!Number.isFinite(num)) return 0;
+  const suffix = match[2];
+  if (suffix === 'B') return Math.round(num * 1_000_000_000);
+  if (suffix === 'M') return Math.round(num * 1_000_000);
+  if (suffix === 'K') return Math.round(num * 1_000);
+  return Math.round(num);
+}
+
 export async function lookupDirectYouTubeUrl(input: string): Promise<VideoItem | null> {
   const videoId = extractDirectYouTubeId(input);
   if (!videoId) return null;
@@ -73,8 +97,185 @@ export async function lookupDirectYouTubeUrl(input: string): Promise<VideoItem |
   };
 }
 
-// Verified real YouTube video IDs per topic used ONLY as a live oEmbed fallback
-// when the backend Express server is unavailable (e.g., static-only preview).
+function formatDurationFromSeconds(totalSeconds: number): string {
+  if (!Number.isFinite(totalSeconds) || totalSeconds <= 0) return '0:00';
+  const s = Math.floor(totalSeconds);
+  const hrs = Math.floor(s / 3600);
+  const mins = Math.floor((s % 3600) / 60);
+  const secs = s % 60;
+  if (hrs > 0) {
+    return `${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }
+  return `${mins}:${String(secs).padStart(2, '0')}`;
+}
+
+async function searchYouTubeViaPiped(query: string): Promise<VideoItem[]> {
+  const endpoint = `https://api.piped.private.coffee/search?q=${encodeURIComponent(query)}&filter=videos`;
+  const controller = new AbortController();
+  const timeout = window.setTimeout(() => controller.abort(), 7500);
+
+  try {
+    const res = await fetch(endpoint, {
+      signal: controller.signal,
+      headers: { Accept: 'application/json' },
+    });
+    if (!res.ok) {
+      throw new Error(`Piped HTTP ${res.status}`);
+    }
+
+    const data = (await res.json()) as {
+      items?: Array<{
+        url?: string;
+        type?: string;
+        title?: string;
+        uploaderName?: string;
+        uploadedDate?: string;
+        duration?: number;
+        views?: number;
+        isShort?: boolean;
+      }>;
+    };
+
+    const videos: VideoItem[] = [];
+    const seen = new Set<string>();
+    for (const item of data.items || []) {
+      if (videos.length >= 24) break;
+      if (item.type && item.type !== 'stream') continue;
+      if (item.isShort) continue;
+      const urlStr = item.url || '';
+      const idMatch = urlStr.match(/[?&]v=([a-zA-Z0-9_-]{11})/);
+      const id = idMatch?.[1];
+      if (!id || seen.has(id) || !item.title) continue;
+      seen.add(id);
+
+      const durSec = typeof item.duration === 'number' && item.duration > 0 ? Math.floor(item.duration) : 0;
+      videos.push({
+        id,
+        title: item.title,
+        channelName: item.uploaderName || 'YouTube',
+        channelUrl: '',
+        durationSeconds: durSec,
+        durationText: formatDurationFromSeconds(durSec),
+        views: typeof item.views === 'number' && item.views >= 0 ? item.views : 0,
+        uploadedAgo: item.uploadedDate || '',
+        thumbnail: `https://i.ytimg.com/vi/${id}/hqdefault.jpg`,
+        url: `https://www.youtube.com/watch?v=${id}`,
+      });
+    }
+
+    return videos;
+  } finally {
+    window.clearTimeout(timeout);
+  }
+}
+
+// Live CORS-enabled fallback search for ANY YouTube keyword when running in a static-only preview
+// where /api/youtube/* returns index.html instead of hitting Express server.ts.
+export async function searchYouTubeViaClientMirror(query: string): Promise<VideoItem[]> {
+  const targetUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}`;
+  const readerUrl = `https://r.jina.ai/${targetUrl}`;
+  const controller = new AbortController();
+  const timeout = window.setTimeout(() => controller.abort(), 14000);
+
+  try {
+    const res = await fetch(readerUrl, {
+      signal: controller.signal,
+      headers: {
+        Accept: 'text/plain',
+      },
+    });
+
+    if (!res.ok) {
+      throw new Error(`Không thể tìm kiếm YouTube (HTTP ${res.status}).`);
+    }
+
+    const text = await res.text();
+    const videos: VideoItem[] = [];
+    const seen = new Set<string>();
+    const re = /###\s+\[([^\]]+)\]\(https:\/\/www\.youtube\.com\/watch\?v=([a-zA-Z0-9_-]{11})[^)]*\)/g;
+
+    let match: RegExpExecArray | null;
+    while ((match = re.exec(text)) !== null && videos.length < 24) {
+      const title = match[1].trim();
+      const id = match[2];
+      if (!title || seen.has(id)) continue;
+      seen.add(id);
+
+      const before = text.slice(Math.max(0, match.index - 260), match.index);
+      const after = text.slice(match.index + match[0].length, match.index + match[0].length + 420);
+
+      const durMatch =
+        before.match(/(\d{1,2}:\d{2}(?::\d{2})?)\s+\1\s+Now playing/i) ||
+        before.match(/(\d{1,2}:\d{2}(?::\d{2})?)\s+Now playing/i) ||
+        before.match(/(\d{1,2}:\d{2}(?::\d{2})?)\)/);
+      const durationText = durMatch ? durMatch[1] : '0:00';
+
+      const chanMatch = after.match(
+        /\[([^\]]+)\]\(https:\/\/www\.youtube\.com\/(?:@[^)]+|channel\/[^)]+|c\/[^)]+|user\/[^)]+)\)/
+      );
+      const channelName = chanMatch ? chanMatch[1].trim() : 'YouTube';
+
+      const metaMatch = after.match(/••\s*([0-9.,]+[KMB]?)\s+(\d+\s*[a-zA-Z]+\s+ago)/i);
+      const views = parseCompactViews(metaMatch?.[1]);
+      const uploadedAgo = metaMatch?.[2]?.trim() || '';
+
+      videos.push({
+        id,
+        title,
+        channelName,
+        channelUrl: '',
+        durationSeconds: parseDurationToSeconds(durationText),
+        durationText,
+        views,
+        uploadedAgo,
+        thumbnail: `https://i.ytimg.com/vi/${id}/hqdefault.jpg`,
+        url: `https://www.youtube.com/watch?v=${id}`,
+      });
+    }
+
+    return videos;
+  } finally {
+    window.clearTimeout(timeout);
+  }
+}
+
+export async function searchYouTubeClientFallback(query: string): Promise<VideoItem[]> {
+  const directVideo = await lookupDirectYouTubeUrl(query);
+  if (directVideo) {
+    return [directVideo];
+  }
+
+  let lastError: Error | null = null;
+  try {
+    const pipedVideos = await searchYouTubeViaPiped(query);
+    if (pipedVideos.length > 0) {
+      return pipedVideos;
+    }
+  } catch (err) {
+    lastError = err instanceof Error ? err : new Error('Piped fallback failed');
+  }
+
+  try {
+    const mirrorVideos = await searchYouTubeViaClientMirror(query);
+    if (mirrorVideos.length > 0) {
+      return mirrorVideos;
+    }
+    return [];
+  } catch (err) {
+    throw lastError || (err instanceof Error ? err : new Error('Không thể tìm kiếm YouTube lúc này.'));
+  }
+}
+
+export const DISCOVER_TOPIC_QUERIES: Record<string, string> = {
+  all: 'nhạc thư giãn lofi chill nhẹ nhàng',
+  sleep: 'nhạc ngủ sâu tiếng mưa rơi thư giãn',
+  lofi: 'lofi hip hop chill beats relax study',
+  nature: 'tiếng mưa rơi thiên nhiên rừng đêm 4k',
+  podcast: 'podcast kể chuyện đêm khuya chữa lành',
+  acoustic: 'nhạc acoustic việt nam nhẹ nhàng buổi tối',
+};
+
+// Verified real YouTube video IDs per topic used ONLY as last-resort oEmbed fallback
 const OEMBED_TOPIC_SEEDS: Record<string, string[]> = {
   all: ['jfKfPfyJRdk', 'eKO9BGdQ7Wk', 'l5WBwutn_qI', '4xDzrJKXOOY', 'AU4FGEt9yX4', 'm7Wya6Z-QdM'],
   sleep: ['eKO9BGdQ7Wk', 'l5WBwutn_qI', 'Bv0KQF3ZQNA', 'E69OzjqVWQc', 'D_twEhvSwHY', '2zqQqnDJ4ZY'],
@@ -90,17 +291,8 @@ export async function fetchDiscoverViaOembedFallback(topic: string): Promise<Vid
   return results.filter((item): item is VideoItem => item !== null);
 }
 
-export function normalizeVietnameseText(text: string): string {
-  return text
-    .toLowerCase()
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/đ/g, 'd')
-    .trim();
-}
-
-export async function safeFetchApiJson<T>(url: string, retries = 2): Promise<T> {
-  const delays = [700, 1400];
+export async function safeFetchApiJson<T>(url: string, retries = 1): Promise<T> {
+  const delays = [700];
   let lastErrorMessage = 'Máy chủ kết nối YouTube tạm thời chưa sẵn sàng.';
 
   for (let attempt = 0; attempt <= retries; attempt++) {
@@ -128,7 +320,6 @@ export async function safeFetchApiJson<T>(url: string, retries = 2): Promise<T> 
         bodyText.slice(0, 120)
       );
 
-      // If a static SPA server returned 200 text/html (index.html), don't waste 4s retrying
       if (res.status === 200 && contentType.includes('text/html')) {
         throw new Error('STATIC_HTML_FALLBACK');
       }
@@ -149,10 +340,20 @@ export async function safeFetchApiJson<T>(url: string, retries = 2): Promise<T> 
     }
 
     if (attempt < retries) {
-      const waitMs = delays[attempt] ?? 1200;
+      const waitMs = delays[attempt] ?? 700;
       await new Promise((resolve) => window.setTimeout(resolve, waitMs));
     }
   }
 
   throw new Error(lastErrorMessage);
+}
+
+export function getFriendlyYouTubeError(err: unknown, defaultMessage = 'Không thể kết nối tới YouTube lúc này. Vui lòng thử lại.'): string {
+  if (err instanceof Error) {
+    if (err.message === 'STATIC_HTML_FALLBACK' || err.name === 'AbortError') {
+      return defaultMessage;
+    }
+    return err.message || defaultMessage;
+  }
+  return defaultMessage;
 }

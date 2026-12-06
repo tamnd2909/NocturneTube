@@ -147,10 +147,12 @@ function collectVideoRenderers(node: unknown, out: NormalizedVideo[], seen: Set<
 async function fetchYouTubeSearchHtml(query: string, limit: number): Promise<NormalizedVideo[]> {
   const url = `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}&hl=vi&gl=VN`;
   const response = await fetch(url, {
+    signal: AbortSignal.timeout(10000),
     headers: {
       'User-Agent':
         'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
       'Accept-Language': 'vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7',
+      Cookie: 'SOCS=CAI',
     },
   });
 
@@ -171,6 +173,66 @@ async function fetchYouTubeSearchHtml(query: string, limit: number): Promise<Nor
   const results: NormalizedVideo[] = [];
   collectVideoRenderers(data, results, new Set<string>(), limit);
   return results;
+}
+
+async function fetchPipedSearchServer(query: string, limit: number): Promise<NormalizedVideo[]> {
+  const url = `https://api.piped.private.coffee/search?q=${encodeURIComponent(query)}&filter=videos`;
+  const response = await fetch(url, {
+    signal: AbortSignal.timeout(8000),
+    headers: { Accept: 'application/json' },
+  });
+  if (!response.ok) {
+    throw new Error(`Piped HTTP ${response.status}`);
+  }
+  const data = (await response.json()) as {
+    items?: Array<{
+      url?: string;
+      type?: string;
+      title?: string;
+      uploaderName?: string;
+      uploaderUrl?: string;
+      uploadedDate?: string;
+      duration?: number;
+      views?: number;
+      isShort?: boolean;
+    }>;
+  };
+  const out: NormalizedVideo[] = [];
+  const seen = new Set<string>();
+  for (const item of data.items || []) {
+    if (out.length >= limit) break;
+    if (item.type && item.type !== 'stream') continue;
+    if (item.isShort) continue;
+    const urlStr = item.url || '';
+    const vMatch = urlStr.match(/[?&]v=([a-zA-Z0-9_-]{11})/);
+    const id = vMatch?.[1];
+    if (!id || seen.has(id) || !item.title) continue;
+    seen.add(id);
+    const durSec = typeof item.duration === 'number' && item.duration > 0 ? Math.floor(item.duration) : 0;
+    const hrs = Math.floor(durSec / 3600);
+    const mins = Math.floor((durSec % 3600) / 60);
+    const secs = durSec % 60;
+    const durationText =
+      durSec <= 0
+        ? '0:00'
+        : hrs > 0
+        ? `${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`
+        : `${mins}:${String(secs).padStart(2, '0')}`;
+
+    out.push({
+      id,
+      title: item.title,
+      channelName: item.uploaderName || 'YouTube Channel',
+      channelUrl: '',
+      durationSeconds: durSec,
+      durationText,
+      views: typeof item.views === 'number' && item.views >= 0 ? item.views : 0,
+      uploadedAgo: item.uploadedDate || '',
+      thumbnail: `https://i.ytimg.com/vi/${id}/hqdefault.jpg`,
+      url: `https://www.youtube.com/watch?v=${id}`,
+    });
+  }
+  return out;
 }
 
 function normalizeSearchVideo(video: yts.VideoSearchResult): NormalizedVideo {
@@ -203,6 +265,35 @@ function normalizeMetadataVideo(video: yts.VideoMetadataResult): NormalizedVideo
   };
 }
 
+async function lookupOembedVideo(videoId: string): Promise<NormalizedVideo | null> {
+  try {
+    const oembedRes = await fetch(
+      `https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=${videoId}&format=json`,
+      { signal: AbortSignal.timeout(6000) }
+    );
+    if (!oembedRes.ok) return null;
+    const oembed = (await oembedRes.json()) as {
+      title?: string;
+      author_name?: string;
+      thumbnail_url?: string;
+    };
+    return {
+      id: videoId,
+      title: oembed.title || 'Video YouTube',
+      channelName: oembed.author_name || 'YouTube Channel',
+      channelUrl: '',
+      durationSeconds: 0,
+      durationText: '0:00',
+      views: 0,
+      uploadedAgo: '',
+      thumbnail: oembed.thumbnail_url || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+      url: `https://www.youtube.com/watch?v=${videoId}`,
+    };
+  } catch {
+    return null;
+  }
+}
+
 async function performYouTubeSearch(query: string, limit = 24): Promise<NormalizedVideo[]> {
   const cacheKey = `${query.toLowerCase()}::${limit}`;
   const cached = searchCache.get(cacheKey);
@@ -221,32 +312,11 @@ async function performYouTubeSearch(query: string, limit = 24): Promise<Normaliz
         return result;
       }
     } catch {
-      // Fallback to oEmbed lookup for direct YouTube ID
-      try {
-        const oembedRes = await fetch(
-          `https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=${directId}&format=json`
-        );
-        if (oembedRes.ok) {
-          const oembed = (await oembedRes.json()) as { title?: string; author_name?: string; thumbnail_url?: string };
-          const result: NormalizedVideo[] = [
-            {
-              id: directId,
-              title: oembed.title || 'Video YouTube',
-              channelName: oembed.author_name || 'YouTube Channel',
-              channelUrl: '',
-              durationSeconds: 0,
-              durationText: '0:00',
-              views: 0,
-              uploadedAgo: '',
-              thumbnail: oembed.thumbnail_url || `https://i.ytimg.com/vi/${directId}/hqdefault.jpg`,
-              url: `https://www.youtube.com/watch?v=${directId}`,
-            },
-          ];
-          searchCache.set(cacheKey, { expiresAt: Date.now() + CACHE_TTL_MS, data: result });
-          return result;
-        }
-      } catch {
-        // Fallback to text search
+      const oembedItem = await lookupOembedVideo(directId);
+      if (oembedItem) {
+        const result = [oembedItem];
+        searchCache.set(cacheKey, { expiresAt: Date.now() + CACHE_TTL_MS, data: result });
+        return result;
       }
     }
   }
@@ -255,15 +325,29 @@ async function performYouTubeSearch(query: string, limit = 24): Promise<Normaliz
   try {
     videos = await fetchYouTubeSearchHtml(query, limit);
   } catch (err) {
-    console.warn('Primary YouTube HTML search failed, falling back to yt-search:', err);
+    console.warn('Primary YouTube HTML search failed, falling back to Piped:', err);
   }
 
   if (videos.length === 0) {
-    const res = await yts(query);
-    videos = (res.videos || []).slice(0, limit).map(normalizeSearchVideo);
+    try {
+      videos = await fetchPipedSearchServer(query, limit);
+    } catch (err) {
+      console.warn('Piped search fallback failed, falling back to yt-search:', err);
+    }
   }
 
-  searchCache.set(cacheKey, { expiresAt: Date.now() + CACHE_TTL_MS, data: videos });
+  if (videos.length === 0) {
+    try {
+      const res = await yts(query);
+      videos = (res.videos || []).slice(0, limit).map(normalizeSearchVideo);
+    } catch (err) {
+      console.warn('yt-search fallback failed:', err);
+    }
+  }
+
+  if (videos.length > 0) {
+    searchCache.set(cacheKey, { expiresAt: Date.now() + CACHE_TTL_MS, data: videos });
+  }
   return videos;
 }
 
@@ -279,6 +363,11 @@ const DISCOVER_TOPICS: Record<string, string> = {
 async function startServer() {
   const app = express();
   app.use(express.json());
+
+  app.use('/api', (_req: Request, res: Response, next: () => void) => {
+    res.setHeader('Cache-Control', 'no-store');
+    next();
+  });
 
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({ ok: true });
@@ -319,11 +408,24 @@ async function startServer() {
         return;
       }
 
-      const meta = await yts({ videoId });
-      const video = normalizeMetadataVideo(meta);
+      let video: NormalizedVideo | null = null;
+      let seedTerms = '';
+      try {
+        const meta = await yts({ videoId });
+        video = normalizeMetadataVideo(meta);
+        seedTerms = `${meta.author?.name || ''} ${meta.title.split(' ').slice(0, 4).join(' ')}`.trim();
+      } catch {
+        video = await lookupOembedVideo(videoId);
+        if (video) {
+          seedTerms = `${video.channelName} ${video.title.split(' ').slice(0, 4).join(' ')}`.trim();
+        }
+      }
 
-      // Fetch related videos using key terms from title + channel
-      const seedTerms = `${meta.author?.name || ''} ${meta.title.split(' ').slice(0, 4).join(' ')}`.trim();
+      if (!video) {
+        res.status(404).json({ error: 'Không tìm thấy thông tin video.' });
+        return;
+      }
+
       let related: NormalizedVideo[] = [];
       if (seedTerms) {
         const candidates = await performYouTubeSearch(seedTerms, 12);
@@ -380,8 +482,17 @@ async function startServer() {
     });
   } else {
     const distPath = path.resolve(__dirname, 'dist');
-    app.use(express.static(distPath));
+    app.use(
+      express.static(distPath, {
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith('index.html')) {
+            res.setHeader('Cache-Control', 'no-cache');
+          }
+        },
+      })
+    );
     app.get('*', (_req: Request, res: Response) => {
+      res.setHeader('Cache-Control', 'no-cache');
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }
